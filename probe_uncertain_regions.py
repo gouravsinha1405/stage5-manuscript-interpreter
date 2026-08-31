@@ -20,7 +20,7 @@ from paddle_ctc_probe import build_artifact, write_overlay, write_report
 from stage5_compare.microcrop import (
     crop_hypotheses,
     descriptive_view_agreement,
-    selected_ambiguity_regions,
+    selected_probe_regions,
 )
 from stage5_compare.paddle_ctc_adapter import DEFAULT_MODEL_NAME, PaddleCtcAdapter
 
@@ -48,10 +48,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--entropy-threshold", type=float, default=0.67)
     parser.add_argument(
         "--selection-mode",
-        choices=("compound", "entropy"),
-        default="compound",
-        help="Use stored multi-feature branch states, or force legacy entropy-only routing.",
+        choices=("probe", "branch", "compound", "entropy"),
+        default="probe",
+        help="Use severe probe states, cheaper branch states, or legacy entropy-only routing.",
     )
+    parser.add_argument("--probe-merge-gap-timesteps", type=int, default=1)
     parser.add_argument("--min-crop-width", type=int, default=24)
     parser.add_argument("--max-regions", type=int, default=None)
     parser.add_argument(
@@ -114,10 +115,11 @@ def process_evidence(
     evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
     source_image = Path(evidence["source_image"])
     image = Image.open(source_image)
-    regions, routing_method = selected_ambiguity_regions(
+    regions, routing_method = selected_probe_regions(
         evidence["timesteps"],
         selection_mode=args.selection_mode,
         entropy_threshold=args.entropy_threshold,
+        max_gap_timesteps=args.probe_merge_gap_timesteps,
     )
     if args.max_regions is not None:
         regions = regions[: args.max_regions]
@@ -160,6 +162,7 @@ def process_evidence(
                     },
                     adapter,
                     probe_args,
+                    raw_posterior_path=view_dir / "raw_ctc_posterior.npy",
                 )
                 artifact_path = view_dir / "ctc_evidence.json"
                 artifact_path.write_text(json.dumps(artifact, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -194,6 +197,7 @@ def process_evidence(
         "source_image": str(source_image),
         "selection_mode": args.selection_mode,
         "routing_method": routing_method,
+        "probe_merge_gap_timesteps": args.probe_merge_gap_timesteps,
         "entropy_threshold": args.entropy_threshold,
         "preprocessing_methods": preprocessing,
         "regions": result_regions,

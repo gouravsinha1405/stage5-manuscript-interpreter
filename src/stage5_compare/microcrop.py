@@ -57,16 +57,65 @@ def branch_candidate_regions(timesteps: Sequence[dict[str, Any]]) -> list[dict[s
     return _contiguous_regions(timesteps, lambda timestep: bool(timestep.get("is_branch_candidate")))
 
 
+def probe_candidate_regions(
+    timesteps: Sequence[dict[str, Any]], max_gap_timesteps: int = 1
+) -> list[dict[str, Any]]:
+    """Consolidate nearby severe ambiguity positions before expensive crop probing."""
+    if max_gap_timesteps < 0:
+        raise ValueError("max_gap_timesteps must be non-negative.")
+    selected = [
+        timestep
+        for timestep in timesteps
+        if timestep.get("is_probe_candidate") and not timestep.get("maps_to_padding", False)
+    ]
+    groups: list[list[dict[str, Any]]] = []
+    for timestep in selected:
+        if not groups or int(timestep["timestep"]) - int(groups[-1][-1]["timestep"]) > max_gap_timesteps + 1:
+            groups.append([timestep])
+        else:
+            groups[-1].append(timestep)
+    regions: list[dict[str, Any]] = []
+    for group in groups:
+        reasons = Counter(reason for item in group for reason in item.get("probe_reasons", []))
+        regions.append(
+            {
+                "region_index": len(regions),
+                "timestep_start": int(group[0]["timestep"]),
+                "timestep_end": int(group[-1]["timestep"]),
+                "x_start": int(group[0]["x_start_estimate"]),
+                "x_end": int(group[-1]["x_end_estimate"]),
+                "contributing_probe_timesteps": [int(item["timestep"]) for item in group],
+                "merged_gap_timestep_count": int(group[-1]["timestep"]) - int(group[0]["timestep"]) + 1 - len(group),
+                "mean_normalized_entropy": sum(float(item["normalized_entropy"]) for item in group) / len(group),
+                "probe_reason_counts": dict(sorted(reasons.items())),
+            }
+        )
+    return regions
+
+
 def selected_ambiguity_regions(
     timesteps: Sequence[dict[str, Any]], *, selection_mode: str, entropy_threshold: float
 ) -> tuple[list[dict[str, Any]], str]:
     """Use compound evidence when available, retaining v1 entropy-only compatibility."""
-    if selection_mode not in {"compound", "entropy"}:
-        raise ValueError("selection_mode must be 'compound' or 'entropy'.")
+    if selection_mode not in {"compound", "branch", "entropy"}:
+        raise ValueError("selection_mode must be 'compound', 'branch', or 'entropy'.")
     has_compound_state = any("is_branch_candidate" in timestep for timestep in timesteps)
     if selection_mode == "compound" and has_compound_state:
         return branch_candidate_regions(timesteps), "compound_branch_policy"
     return high_uncertainty_regions(timesteps, entropy_threshold), "entropy_threshold_fallback"
+
+
+def selected_probe_regions(
+    timesteps: Sequence[dict[str, Any]], *, selection_mode: str, entropy_threshold: float, max_gap_timesteps: int
+) -> tuple[list[dict[str, Any]], str]:
+    """Use severe probe state by default, retaining explicit legacy selection modes."""
+    if selection_mode == "probe" and any("is_probe_candidate" in item for item in timesteps):
+        return probe_candidate_regions(timesteps, max_gap_timesteps), "compound_probe_policy"
+    return selected_ambiguity_regions(
+        timesteps,
+        selection_mode="branch" if selection_mode == "probe" else selection_mode,
+        entropy_threshold=entropy_threshold,
+    )
 
 
 def crop_hypotheses(

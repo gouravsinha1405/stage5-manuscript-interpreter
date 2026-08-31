@@ -11,6 +11,7 @@ from stage5_compare.ctc_evidence import (
     normalize_ctc_scores,
     posterior_diagnostics,
     retained_candidates,
+    source_line_geometry,
     stable_softmax,
 )
 
@@ -60,9 +61,19 @@ class CtcEvidenceTests(unittest.TestCase):
 
     def test_coordinate_mapping_is_bounded(self) -> None:
         mapping = CoordinateMap(100, 30, 320, 48, 240, 10)
-        self.assertEqual(mapping.timestep_bounds(0), (0, 10, 5))
-        self.assertEqual(mapping.timestep_bounds(9), (90, 100, 95))
+        self.assertEqual(mapping.timestep_bounds(0), (0, 14, 7))
+        self.assertTrue(mapping.timestep_geometry(8)["maps_to_padding"])
+        self.assertTrue(mapping.timestep_geometry(9)["maps_to_padding"])
+        with self.assertRaises(ValueError):
+            mapping.timestep_bounds(9)
         self.assertEqual(mapping.valid_ratio, 0.75)
+
+    def test_microcrop_geometry_maps_back_through_scale_and_offset(self) -> None:
+        geometry = CoordinateMap(100, 30, 320, 48, 320, 10).timestep_geometry(2)
+        mapped = source_line_geometry(geometry, crop_x_start=40, scale_factor=2.0)
+        self.assertEqual(mapped["source_line_x_start_estimate"], 50.0)
+        self.assertEqual(mapped["source_line_x_end_estimate"], 55.0)
+        self.assertFalse(mapped["source_line_alignment_is_exact"])
 
     def test_confident_ctc_pulse_is_not_locally_unstable(self) -> None:
         states = ambiguity_states([[0.98, 0.01, 0.01], [0.02, 0.97, 0.01], [0.02, 0.97, 0.01], [0.98, 0.01, 0.01], [0.02, 0.01, 0.97]])
@@ -80,10 +91,37 @@ class CtcEvidenceTests(unittest.TestCase):
         self.assertIn("blank_nonblank_competition", state["branch_reasons"])
         self.assertAlmostEqual(state["existence_probability"], 0.51)
 
-    def test_confident_identity_flips_raise_local_identity_instability(self) -> None:
-        states = ambiguity_states([[0.02, 0.97, 0.01, 0.0], [0.02, 0.01, 0.97, 0.0], [0.02, 0.97, 0.01, 0.0], [0.02, 0.01, 0.0, 0.97]])
+    def test_confident_forward_identity_progression_is_not_instability(self) -> None:
+        states = ambiguity_states([[0.02, 0.97, 0.01, 0.0], [0.02, 0.01, 0.97, 0.0], [0.02, 0.01, 0.0, 0.97]])
         self.assertGreaterEqual(states[1]["local_instability"]["identity"]["nonblank_top1_flip_count"], 2)
-        self.assertIn("unstable_nonblank_identity", states[1]["branch_reasons"])
+        self.assertEqual(states[1]["local_instability"]["identity"]["competitive_identity_switch_count"], 0)
+        self.assertNotIn("competitive_identity_switch", states[1]["branch_reasons"])
+
+    def test_competitive_identity_switch_is_a_branch_not_automatically_a_probe(self) -> None:
+        states = ambiguity_states([[0.02, 0.52, 0.43, 0.03], [0.02, 0.44, 0.51, 0.03]])
+        state = states[0]
+        transition = state["local_instability"]["identity"]["adjacent_transitions"][0]
+        self.assertTrue(transition["competitive_identity_switch"])
+        self.assertIn("competitive_identity_switch", state["branch_reasons"])
+        self.assertFalse(state["is_probe_candidate"])
+
+    def test_competitive_identity_reversal_is_a_probe_candidate(self) -> None:
+        states = ambiguity_states([[0.02, 0.52, 0.43], [0.02, 0.44, 0.51], [0.02, 0.50, 0.46]])
+        center = states[1]
+        self.assertEqual(center["local_instability"]["identity"]["competitive_identity_reversal_count"], 1)
+        self.assertIn("competitive_identity_reversal", center["branch_reasons"])
+        self.assertIn("competitive_identity_reversal", center["probe_reasons"])
+
+    def test_moderate_posterior_ambiguity_can_branch_without_probing(self) -> None:
+        state = ambiguity_states([[0.02, 0.54, 0.43, 0.01]])[0]
+        self.assertTrue(state["is_branch_candidate"])
+        self.assertFalse(state["is_probe_candidate"])
+
+    def test_severe_blank_symbol_ambiguity_branches_and_probes(self) -> None:
+        state = ambiguity_states([[0.49, 0.48, 0.03]])[0]
+        self.assertTrue(state["is_branch_candidate"])
+        self.assertTrue(state["is_probe_candidate"])
+        self.assertIn("severe_blank_nonblank_competition", state["probe_reasons"])
 
     def test_repeated_existence_indecision_is_detected(self) -> None:
         states = ambiguity_states([[0.52, 0.48], [0.47, 0.53], [0.53, 0.47], [0.45, 0.55], [0.51, 0.49]])

@@ -23,20 +23,85 @@ class CoordinateMap:
         return self.valid_width / self.recognizer_width
 
     def timestep_bounds(self, timestep: int) -> tuple[int, int, int]:
+        """Return approximate source bounds for a CTC cell containing source pixels."""
+        geometry = self.timestep_geometry(timestep)
+        if geometry["maps_to_padding"]:
+            raise ValueError(f"Timestep {timestep} maps only to recognizer right padding.")
+        return (
+            int(geometry["x_start_estimate"]),
+            int(geometry["x_end_estimate"]),
+            int(geometry["x_center_estimate"]),
+        )
+
+    def timestep_geometry(self, timestep: int) -> dict[str, int | float | bool | None]:
+        """Map one CTC cell through recognizer padding to approximate source pixels."""
         if not 0 <= timestep < self.timestep_count:
             raise ValueError(f"Timestep {timestep} is outside the CTC sequence.")
-        valid_original_width = self.original_width
-        start = math.floor(timestep * valid_original_width / self.timestep_count)
-        end = math.ceil((timestep + 1) * valid_original_width / self.timestep_count)
+        recognizer_start = math.floor(timestep * self.recognizer_width / self.timestep_count)
+        recognizer_end = math.ceil((timestep + 1) * self.recognizer_width / self.timestep_count)
+        recognizer_end = max(recognizer_start, recognizer_end)
+        valid_start = max(0, min(self.valid_width, recognizer_start))
+        valid_end = max(valid_start, min(self.valid_width, recognizer_end))
+        overlap_width = valid_end - valid_start
+        cell_width = max(1, recognizer_end - recognizer_start)
+        maps_to_padding = overlap_width == 0
+        if maps_to_padding:
+            return {
+                "recognizer_x_start_estimate": recognizer_start,
+                "recognizer_x_end_estimate": recognizer_end,
+                "valid_recognizer_x_start_estimate": valid_start,
+                "valid_recognizer_x_end_estimate": valid_end,
+                "valid_content_fraction": 0.0,
+                "maps_to_padding": True,
+                "x_start_estimate": None,
+                "x_end_estimate": None,
+                "x_center_estimate": None,
+            }
+        start = math.floor(valid_start * self.original_width / self.valid_width)
+        end = math.ceil(valid_end * self.original_width / self.valid_width)
         start = max(0, min(self.original_width, start))
         end = max(start, min(self.original_width, end))
-        center = round((start + end) / 2)
-        return start, end, center
+        return {
+            "recognizer_x_start_estimate": recognizer_start,
+            "recognizer_x_end_estimate": recognizer_end,
+            "valid_recognizer_x_start_estimate": valid_start,
+            "valid_recognizer_x_end_estimate": valid_end,
+            "valid_content_fraction": overlap_width / cell_width,
+            "maps_to_padding": False,
+            "x_start_estimate": start,
+            "x_end_estimate": end,
+            "x_center_estimate": round((start + end) / 2),
+        }
+
+
+def source_line_geometry(
+    geometry: dict[str, int | float | bool | None], *, crop_x_start: int = 0, scale_factor: float = 1.0
+) -> dict[str, float | bool | None]:
+    """Undo micro-crop scaling and offset for approximate original-line coordinates."""
+    if scale_factor <= 0:
+        raise ValueError("scale_factor must be positive.")
+    if bool(geometry["maps_to_padding"]):
+        return {
+            "source_line_x_start_estimate": None,
+            "source_line_x_end_estimate": None,
+            "source_line_x_center_estimate": None,
+            "source_line_maps_to_padding": True,
+            "source_line_alignment_is_exact": False,
+        }
+    start = crop_x_start + float(geometry["x_start_estimate"]) / scale_factor
+    end = crop_x_start + float(geometry["x_end_estimate"]) / scale_factor
+    return {
+        "source_line_x_start_estimate": start,
+        "source_line_x_end_estimate": end,
+        "source_line_x_center_estimate": (start + end) / 2,
+        "source_line_maps_to_padding": False,
+        "source_line_alignment_is_exact": False,
+    }
 
 
 @dataclass(frozen=True)
 class AmbiguityPolicy:
-    """Transparent, independently configurable branch conditions."""
+    """Transparent, independently configurable branch and probe conditions."""
 
     window_size: int = 5
     entropy_threshold: float | None = 0.67
@@ -48,9 +113,16 @@ class AmbiguityPolicy:
     existence_near_half_count_threshold: int | None = 3
     existence_oscillation_count_threshold: int | None = 2
     identity_min_existence: float = 0.60
-    weighted_identity_js_mean_threshold: float | None = 0.25
-    identity_flip_count_threshold: int | None = 2
-    identity_reversal_count_threshold: int | None = 1
+    competitive_cross_support_threshold: float | None = 0.20
+    competitive_switch_count_threshold: int | None = 1
+    competitive_reversal_count_threshold: int | None = 1
+    probe_top1_probability_threshold: float | None = 0.35
+    probe_top1_top2_margin_threshold: float | None = 0.04
+    probe_blank_nonblank_gap_threshold: float | None = 0.05
+    probe_blank_competition_min_probability: float = 0.30
+    probe_competitive_switch_count_threshold: int | None = 2
+    probe_competitive_reversal_count_threshold: int | None = 1
+    probe_multiple_branch_reason_count: int | None = 4
 
     def __post_init__(self) -> None:
         if self.window_size not in {3, 5, 7}:
@@ -59,6 +131,7 @@ class AmbiguityPolicy:
             ("blank_competition_min_probability", self.blank_competition_min_probability),
             ("existence_near_half_band", self.existence_near_half_band),
             ("identity_min_existence", self.identity_min_existence),
+            ("probe_blank_competition_min_probability", self.probe_blank_competition_min_probability),
         ):
             if not 0 <= value <= 1:
                 raise ValueError(f"{name} must be between zero and one.")
@@ -75,9 +148,16 @@ class AmbiguityPolicy:
             "existence_near_half_count_threshold": self.existence_near_half_count_threshold,
             "existence_oscillation_count_threshold": self.existence_oscillation_count_threshold,
             "identity_min_existence": self.identity_min_existence,
-            "weighted_identity_js_mean_threshold": self.weighted_identity_js_mean_threshold,
-            "identity_flip_count_threshold": self.identity_flip_count_threshold,
-            "identity_reversal_count_threshold": self.identity_reversal_count_threshold,
+            "competitive_cross_support_threshold": self.competitive_cross_support_threshold,
+            "competitive_switch_count_threshold": self.competitive_switch_count_threshold,
+            "competitive_reversal_count_threshold": self.competitive_reversal_count_threshold,
+            "probe_top1_probability_threshold": self.probe_top1_probability_threshold,
+            "probe_top1_top2_margin_threshold": self.probe_top1_top2_margin_threshold,
+            "probe_blank_nonblank_gap_threshold": self.probe_blank_nonblank_gap_threshold,
+            "probe_blank_competition_min_probability": self.probe_blank_competition_min_probability,
+            "probe_competitive_switch_count_threshold": self.probe_competitive_switch_count_threshold,
+            "probe_competitive_reversal_count_threshold": self.probe_competitive_reversal_count_threshold,
+            "probe_multiple_branch_reason_count": self.probe_multiple_branch_reason_count,
         }
 
 
@@ -178,6 +258,57 @@ def _mean(values: Sequence[float]) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
+def competitive_identity_switches(
+    identities: Sequence[Sequence[float]],
+    existence: Sequence[float],
+    nonblank_top1: Sequence[int],
+    *,
+    blank_index: int,
+    minimum_existence: float,
+    cross_support_threshold: float | None,
+) -> list[dict[str, Any]]:
+    """Describe adjacent identity changes without mistaking clean progression for doubt."""
+    nonblank_indices = [index for index in range(len(identities[0]) + 1) if index != blank_index]
+    positions = {class_index: position for position, class_index in enumerate(nonblank_indices)}
+    transitions: list[dict[str, Any]] = []
+    for timestep, (before, after) in enumerate(zip(identities, identities[1:])):
+        outgoing = nonblank_top1[timestep]
+        incoming = nonblank_top1[timestep + 1]
+        changed = outgoing != incoming
+        outgoing_position = positions[outgoing]
+        incoming_position = positions[incoming]
+        outgoing_before = before[outgoing_position]
+        incoming_before = before[incoming_position]
+        outgoing_after = after[outgoing_position]
+        incoming_after = after[incoming_position]
+        cross_support = min(incoming_before, outgoing_after)
+        competitive = bool(
+            changed
+            and cross_support_threshold is not None
+            and min(existence[timestep], existence[timestep + 1]) >= minimum_existence
+            and cross_support >= cross_support_threshold
+        )
+        transitions.append(
+            {
+                "from_timestep": timestep,
+                "to_timestep": timestep + 1,
+                "outgoing_class_index": outgoing,
+                "incoming_class_index": incoming,
+                "nonblank_top1_changed": changed,
+                "outgoing_symbol_probability_before_switch": outgoing_before,
+                "incoming_symbol_probability_before_switch": incoming_before,
+                "outgoing_symbol_probability_after_switch": outgoing_after,
+                "incoming_symbol_probability_after_switch": incoming_after,
+                "pair_competition_floor": min(
+                    outgoing_before, incoming_before, outgoing_after, incoming_after
+                ),
+                "cross_support": cross_support,
+                "competitive_identity_switch": competitive,
+            }
+        )
+    return transitions
+
+
 def ambiguity_states(
     posteriors: Sequence[Sequence[float]],
     *,
@@ -205,6 +336,21 @@ def ambiguity_states(
         min(existence[index], existence[index + 1]) * value
         for index, value in enumerate(identity_js)
     ]
+    transitions = competitive_identity_switches(
+        identities,
+        existence,
+        nonblank_top1,
+        blank_index=blank_index,
+        minimum_existence=active_policy.identity_min_existence,
+        cross_support_threshold=active_policy.competitive_cross_support_threshold,
+    )
+    competitive_reversals = [False for _ in posteriors]
+    for index in range(1, len(posteriors) - 1):
+        competitive_reversals[index] = bool(
+            nonblank_top1[index - 1] == nonblank_top1[index + 1] != nonblank_top1[index]
+            and transitions[index - 1]["competitive_identity_switch"]
+            and transitions[index]["competitive_identity_switch"]
+        )
     states: list[dict[str, Any]] = []
     radius = active_policy.window_size // 2
     for index, base in enumerate(diagnostics):
@@ -213,6 +359,7 @@ def ambiguity_states(
         window_existence = existence[start:end]
         window_js = identity_js[start : max(start, end - 1)]
         window_weighted_js = weighted_identity_js[start : max(start, end - 1)]
+        window_transitions = transitions[start : max(start, end - 1)]
         window_classes = nonblank_top1[start:end]
         eligible = [value >= active_policy.identity_min_existence for value in window_existence]
         flip_count = sum(
@@ -221,12 +368,11 @@ def ambiguity_states(
                 window_classes, window_classes[1:], eligible, eligible[1:]
             )
         )
-        reversal_count = sum(
-            first == third != second and first_eligible and second_eligible and third_eligible
-            for first, second, third, first_eligible, second_eligible, third_eligible in zip(
-                window_classes, window_classes[1:], window_classes[2:], eligible, eligible[1:], eligible[2:]
-            )
+        competitive_switch_count = sum(
+            bool(transition["competitive_identity_switch"])
+            for transition in window_transitions
         )
+        competitive_reversal_count = sum(competitive_reversals[start:end])
         local_instability = {
             "window_size": active_policy.window_size,
             "existence": {
@@ -250,7 +396,15 @@ def ambiguity_states(
                 "weighted_js_mean": _mean(window_weighted_js),
                 "weighted_js_max": max(window_weighted_js, default=0.0),
                 "nonblank_top1_flip_count": flip_count,
-                "identity_reversal_count": reversal_count,
+                "identity_reversal_count": sum(
+                    first == third != second and first_eligible and second_eligible and third_eligible
+                    for first, second, third, first_eligible, second_eligible, third_eligible in zip(
+                        window_classes, window_classes[1:], window_classes[2:], eligible, eligible[1:], eligible[2:]
+                    )
+                ),
+                "competitive_identity_switch_count": competitive_switch_count,
+                "competitive_identity_reversal_count": competitive_reversal_count,
+                "adjacent_transitions": window_transitions,
             },
         }
         reasons: list[str] = []
@@ -276,26 +430,63 @@ def ambiguity_states(
         ):
             reasons.append("unstable_symbol_existence")
         identity_local = local_instability["identity"]
-        identity_flips = (
-            active_policy.identity_flip_count_threshold is not None
-            and identity_local["nonblank_top1_flip_count"] >= active_policy.identity_flip_count_threshold
-        )
-        identity_reversals = (
-            active_policy.identity_reversal_count_threshold is not None
-            and identity_local["identity_reversal_count"] >= active_policy.identity_reversal_count_threshold
-        )
         if (
-            active_policy.weighted_identity_js_mean_threshold is not None
-            and identity_local["weighted_js_mean"] >= active_policy.weighted_identity_js_mean_threshold
-            and (identity_flips or identity_reversals)
+            active_policy.competitive_switch_count_threshold is not None
+            and identity_local["competitive_identity_switch_count"]
+            >= active_policy.competitive_switch_count_threshold
         ):
-            reasons.append("unstable_nonblank_identity")
+            reasons.append("competitive_identity_switch")
+        if (
+            active_policy.competitive_reversal_count_threshold is not None
+            and identity_local["competitive_identity_reversal_count"]
+            >= active_policy.competitive_reversal_count_threshold
+        ):
+            reasons.append("competitive_identity_reversal")
+        probe_reasons: list[str] = []
+        if (
+            active_policy.probe_top1_probability_threshold is not None
+            and base["top1_probability"] <= active_policy.probe_top1_probability_threshold
+        ):
+            probe_reasons.append("very_weak_top1_probability")
+        if (
+            active_policy.probe_top1_top2_margin_threshold is not None
+            and base["top1_top2_margin"] <= active_policy.probe_top1_top2_margin_threshold
+        ):
+            probe_reasons.append("extremely_small_top1_top2_margin")
+        if (
+            active_policy.probe_blank_nonblank_gap_threshold is not None
+            and base["blank_nonblank_gap"] <= active_policy.probe_blank_nonblank_gap_threshold
+            and base["blank_probability"] >= active_policy.probe_blank_competition_min_probability
+            and base["best_nonblank_probability"] >= active_policy.probe_blank_competition_min_probability
+        ):
+            probe_reasons.append("severe_blank_nonblank_competition")
+        if "unstable_symbol_existence" in reasons:
+            probe_reasons.append("repeated_existence_indecision")
+        if (
+            active_policy.probe_competitive_switch_count_threshold is not None
+            and identity_local["competitive_identity_switch_count"]
+            >= active_policy.probe_competitive_switch_count_threshold
+        ):
+            probe_reasons.append("repeated_competitive_identity_switches")
+        if (
+            active_policy.probe_competitive_reversal_count_threshold is not None
+            and identity_local["competitive_identity_reversal_count"]
+            >= active_policy.probe_competitive_reversal_count_threshold
+        ):
+            probe_reasons.append("competitive_identity_reversal")
+        if (
+            active_policy.probe_multiple_branch_reason_count is not None
+            and len(reasons) >= active_policy.probe_multiple_branch_reason_count
+        ):
+            probe_reasons.append("multiple_branch_signals")
         states.append(
             {
                 **base,
                 "local_instability": local_instability,
                 "branch_reasons": reasons,
                 "is_branch_candidate": bool(reasons),
+                "probe_reasons": probe_reasons,
+                "is_probe_candidate": bool(probe_reasons),
             }
         )
     return states
